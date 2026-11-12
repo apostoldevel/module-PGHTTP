@@ -83,6 +83,51 @@ void PGHTTP::do_delete(const HttpRequest& req, HttpResponse& resp)
 void PGHTTP::pq_dispatch(const HttpRequest& req, HttpResponse& resp,
                           std::string_view pg_func, bool has_body)
 {
+    // No value passed on can hold a NUL byte: a raw one would cut the
+    // statement, and one written as \u0000 is refused by jsonb. A request
+    // that carries one — in the body, or decoded from %00 in a query
+    // parameter or a form field — is answered 400 before any SQL is built.
+    // The path is not percent-decoded, and the HTTP parser refuses a NUL in
+    // a header.
+    auto nul_in = [](std::string_view s) { return s.find('\0') != std::string_view::npos; };
+    auto bad_request = [&resp] {
+        reply_error(resp, HttpStatus::bad_request, "the request contains a NUL byte");
+    };
+
+    for (const auto& [k, v] : req.params) {
+        if (nul_in(k) || nul_in(v)) {
+            bad_request();
+            return;
+        }
+    }
+
+    std::string body_json;
+
+    if (has_body) {
+        // Determine body content: JSON passthrough or form-to-json conversion
+        auto ct = req.content_type();
+        std::transform(ct.begin(), ct.end(), ct.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+
+        if (req.body.empty()) {
+            body_json = "null";
+        } else if (nul_in(req.body)) {
+            bad_request();
+            return;
+        } else if (ct.find("application/json") != std::string::npos) {
+            body_json = pq_quote_literal(req.body);
+        } else {
+            auto form = parse_form_body(req.body);
+            for (const auto& [k, v] : form.items()) {
+                if (nul_in(k) || nul_in(v.get_ref<const std::string&>())) {
+                    bad_request();
+                    return;
+                }
+            }
+            body_json = pq_quote_literal(form.dump());
+        }
+    }
+
     auto path_q    = pq_quote_literal(req.path);
     auto headers_j = headers_to_json(req.headers);
     auto params_j  = params_to_json(req.params);
@@ -90,20 +135,6 @@ void PGHTTP::pq_dispatch(const HttpRequest& req, HttpResponse& resp,
     std::string sql;
 
     if (has_body) {
-        // Determine body content: JSON passthrough or form-to-json conversion
-        std::string body_json;
-        auto ct = req.content_type();
-        std::transform(ct.begin(), ct.end(), ct.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
-
-        if (req.body.empty()) {
-            body_json = "null";
-        } else if (ct.find("application/json") != std::string::npos) {
-            body_json = pq_quote_literal(req.body);
-        } else {
-            body_json = pq_quote_literal(form_to_json(req.body));
-        }
-
         sql = fmt::format("SELECT * FROM {}({}, {}::jsonb, {}::jsonb, {}::json)",
                           pg_func, path_q, pq_quote_literal(headers_j),
                           pq_quote_literal(params_j), body_json);
