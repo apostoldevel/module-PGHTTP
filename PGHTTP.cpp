@@ -119,7 +119,9 @@ void PGHTTP::pq_dispatch(const HttpRequest& req, HttpResponse& resp,
         } else {
             auto form = parse_form_body(req.body);
             for (const auto& [k, v] : form.items()) {
-                if (nul_in(k) || nul_in(v.get_ref<const std::string&>())) {
+                // parse_form_body yields strings only; anything else is refused
+                // rather than read as one.
+                if (nul_in(k) || !v.is_string() || nul_in(v.get_ref<const std::string&>())) {
                     bad_request();
                     return;
                 }
