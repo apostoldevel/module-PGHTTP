@@ -84,19 +84,21 @@ void PGHTTP::pq_dispatch(const HttpRequest& req, HttpResponse& resp,
                           std::string_view pg_func, bool has_body)
 {
     // No value passed on can hold a NUL byte: a raw one would cut the
-    // statement, and one written as \u0000 is refused by jsonb. A request
-    // that carries one — in the body, or decoded from %00 in a query
-    // parameter or a form field — is answered 400 before any SQL is built.
-    // The path is not percent-decoded, and the HTTP parser refuses a NUL in
-    // a header.
+    // statement. A request that carries a raw one — in the body, or decoded
+    // from %00 in a query parameter or a form field — is answered 400 before
+    // any SQL is built. The path is not percent-decoded, and the HTTP parser
+    // refuses a NUL in a header. A JSON body may still spell one as the
+    // escape \u0000: that is valid JSON, passes the check below and is
+    // refused by jsonb in the database.
+    constexpr std::string_view nul_byte = "the request contains a NUL byte";
     auto nul_in = [](std::string_view s) { return s.find('\0') != std::string_view::npos; };
-    auto bad_request = [&resp] {
-        reply_error(resp, HttpStatus::bad_request, "the request contains a NUL byte");
+    auto bad_request = [&resp](std::string_view why) {
+        reply_error(resp, HttpStatus::bad_request, std::string(why));
     };
 
     for (const auto& [k, v] : req.params) {
         if (nul_in(k) || nul_in(v)) {
-            bad_request();
+            bad_request(nul_byte);
             return;
         }
     }
@@ -112,9 +114,22 @@ void PGHTTP::pq_dispatch(const HttpRequest& req, HttpResponse& resp,
         if (req.body.empty()) {
             body_json = "null";
         } else if (nul_in(req.body)) {
-            bad_request();
+            bad_request(nul_byte);
             return;
         } else if (ct.find("application/json") != std::string::npos) {
+            // The body is passed on verbatim and cast to json in the statement;
+            // one that is not JSON would fail that cast before the function is
+            // called and come back as a 500 carrying the database's message.
+            // It is a malformed request: answered 400 here, never sent to SQL.
+            // accept() skips a leading UTF-8 byte order mark the json cast
+            // refuses, so one is refused here too. accept() is stricter than
+            // the cast in one corner: a number out of the double range is
+            // answered 400.
+            constexpr std::string_view bom = "\xEF\xBB\xBF";
+            if (req.body.starts_with(bom) || !nlohmann::json::accept(req.body)) {
+                bad_request("the request body is not valid JSON");
+                return;
+            }
             body_json = pq_quote_literal(req.body);
         } else {
             auto form = parse_form_body(req.body);
@@ -122,7 +137,7 @@ void PGHTTP::pq_dispatch(const HttpRequest& req, HttpResponse& resp,
                 // parse_form_body yields strings only; anything else is refused
                 // rather than read as one.
                 if (nul_in(k) || !v.is_string() || nul_in(v.get_ref<const std::string&>())) {
-                    bad_request();
+                    bad_request(nul_byte);
                     return;
                 }
             }

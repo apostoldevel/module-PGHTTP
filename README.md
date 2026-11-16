@@ -49,6 +49,7 @@ http[s]://<hosthame>[:<port>]/<route1>/<route2>/.../<routeN>
 * HTTP `4XX` status codes are used for client-side errors - the problem is on the client side.
 * HTTP `5XX` status codes are used for internal errors - the problem is on the server side. It is important **NOT** to consider this as a failure operation. The execution status is **UNKNOWN** and may be successful.
 * A request with a NUL byte in its body, a query parameter or a form field (`%00` included) is answered `400` by the module and is not passed to the database.
+* A body sent as `application/json` that is not valid JSON is answered `400` by the module and is not passed to the database.
 
 ## Passing Parameters
 * For `GET` endpoints, parameters should be sent as a `query string`.
