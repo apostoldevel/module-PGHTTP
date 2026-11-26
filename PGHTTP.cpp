@@ -9,10 +9,12 @@
 #include "apostol/pg_utils.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <fmt/format.h>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 
 namespace apostol
 {
@@ -80,6 +82,89 @@ void PGHTTP::do_delete(const HttpRequest& req, HttpResponse& resp)
 
 // ─── pq_dispatch ────────────────────────────────────────────────────────────
 
+namespace
+{
+
+/// Well-formed UTF-8 (RFC 3629): no overlong form, no surrogate, nothing past
+/// U+10FFFF — the same rule the JSON serializer and the database apply.
+bool is_valid_utf8(std::string_view s)
+{
+    const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+    const auto* end = p + s.size();
+
+    while (p < end) {
+        const unsigned char c = *p;
+        if (c < 0x80) {
+            ++p;
+            continue;
+        }
+
+        std::size_t len;
+        unsigned char lo = 0x80, hi = 0xBF;   // range of the second byte
+        if (c >= 0xC2 && c <= 0xDF) {
+            len = 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            len = 3;
+            if (c == 0xE0) lo = 0xA0;         // overlong
+            if (c == 0xED) hi = 0x9F;         // surrogates
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            len = 4;
+            if (c == 0xF0) lo = 0x90;         // overlong
+            if (c == 0xF4) hi = 0x8F;         // past U+10FFFF
+        } else {
+            return false;
+        }
+
+        if (static_cast<std::size_t>(end - p) < len)
+            return false;
+        if (p[1] < lo || p[1] > hi)
+            return false;
+        for (std::size_t i = 2; i < len; ++i)
+            if (p[i] < 0x80 || p[i] > 0xBF)
+                return false;
+        p += len;
+    }
+    return true;
+}
+
+/// Validates a JSON text without building it, as json::accept() does, and
+/// stops at the first string or key that decodes to one holding a NUL.
+struct NulStringSax
+{
+    using json = nlohmann::json;
+
+    bool found_nul = false;
+
+    bool check(const std::string& s)
+    {
+        if (s.find('\0') != std::string::npos) {
+            found_nul = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool null() { return true; }
+    bool boolean(bool) { return true; }
+    bool number_integer(json::number_integer_t) { return true; }
+    bool number_unsigned(json::number_unsigned_t) { return true; }
+    bool number_float(json::number_float_t, const json::string_t&) { return true; }
+    bool string(json::string_t& s) { return check(s); }
+    bool binary(json::binary_t&) { return true; }
+    bool start_object(std::size_t) { return true; }
+    bool key(json::string_t& s) { return check(s); }
+    bool end_object() { return true; }
+    bool start_array(std::size_t) { return true; }
+    bool end_array() { return true; }
+    template <class Exception>
+    bool parse_error(std::size_t, const std::string&, const Exception&)
+    {
+        return false;
+    }
+};
+
+} // namespace
+
 void PGHTTP::pq_dispatch(const HttpRequest& req, HttpResponse& resp,
                           std::string_view pg_func, bool has_body)
 {
@@ -87,10 +172,16 @@ void PGHTTP::pq_dispatch(const HttpRequest& req, HttpResponse& resp,
     // statement. A request that carries a raw one — in the body, or decoded
     // from %00 in a query parameter or a form field — is answered 400 before
     // any SQL is built. The path is not percent-decoded, and the HTTP parser
-    // refuses a NUL in a header. A JSON body may still spell one as the
-    // escape \u0000: that is valid JSON, passes the check below and is
-    // refused by jsonb in the database.
+    // refuses a NUL in a header. A JSON body may spell one as the escape
+    // \u0000: that is valid JSON, but jsonb in the database refuses it, so a
+    // string or a key holding one is answered 400 here as well.
+    //
+    // Every header, query parameter and form field is serialized to JSON,
+    // which requires valid UTF-8; a value that is not would throw there and
+    // cost the client its connection. Such a request, and one whose path is
+    // not UTF-8, is answered 400 too — after the NUL checks.
     constexpr std::string_view nul_byte = "the request contains a NUL byte";
+    constexpr std::string_view not_utf8 = "the request is not valid UTF-8";
     auto nul_in = [](std::string_view s) { return s.find('\0') != std::string_view::npos; };
     auto bad_request = [&resp](std::string_view why) {
         reply_error(resp, HttpStatus::bad_request, std::string(why));
@@ -121,13 +212,16 @@ void PGHTTP::pq_dispatch(const HttpRequest& req, HttpResponse& resp,
             // one that is not JSON would fail that cast before the function is
             // called and come back as a 500 carrying the database's message.
             // It is a malformed request: answered 400 here, never sent to SQL.
-            // accept() skips a leading UTF-8 byte order mark the json cast
-            // refuses, so one is refused here too. accept() is stricter than
+            // The parser skips a leading UTF-8 byte order mark the json cast
+            // refuses, so one is refused here too. The parser is stricter than
             // the cast in one corner: a number out of the double range is
-            // answered 400.
+            // answered 400. It decodes every string and key, so an
+            // escaped \u0000 is seen here as the NUL it stands for, and an
+            // escaped backslash followed by "u0000" is not.
             constexpr std::string_view bom = "\xEF\xBB\xBF";
-            if (req.body.starts_with(bom) || !nlohmann::json::accept(req.body)) {
-                bad_request("the request body is not valid JSON");
+            NulStringSax sax;
+            if (req.body.starts_with(bom) || !nlohmann::json::sax_parse(req.body, &sax)) {
+                bad_request(sax.found_nul ? nul_byte : "the request body is not valid JSON");
                 return;
             }
             body_json = pq_quote_literal(req.body);
@@ -141,8 +235,29 @@ void PGHTTP::pq_dispatch(const HttpRequest& req, HttpResponse& resp,
                     return;
                 }
             }
+            for (const auto& [k, v] : form.items()) {
+                if (!is_valid_utf8(k) || !is_valid_utf8(v.get_ref<const std::string&>())) {
+                    bad_request(not_utf8);
+                    return;
+                }
+            }
             body_json = pq_quote_literal(form.dump());
         }
+    }
+
+    // After every NUL check, so that a NUL is always the answer when the
+    // request holds one. The path goes into the statement as text, which the
+    // database refuses when it is not UTF-8; it is not percent-decoded and
+    // the HTTP parser refuses a raw byte above 0x7F in it, so its check is
+    // defensive.
+    bool utf8 = is_valid_utf8(req.path);
+    for (const auto& [k, v] : req.params)
+        utf8 = utf8 && is_valid_utf8(k) && is_valid_utf8(v);
+    for (const auto& [k, v] : req.headers)
+        utf8 = utf8 && is_valid_utf8(k) && is_valid_utf8(v);
+    if (!utf8) {
+        bad_request(not_utf8);
+        return;
     }
 
     auto path_q    = pq_quote_literal(req.path);
